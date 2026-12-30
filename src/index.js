@@ -99,13 +99,24 @@ async function handlePlay(message, rawQuery) {
   }
 
   const statusMsg = await message.reply('🔎 Mengambil informasi lagu...');
+  const player = music.getOrCreate(message.guild.id);
+  const wasAlreadyPlaying = Boolean(player.current || player.isTransitioning);
 
   try {
-    const resolved = isSpotifyUrl(rawQuery)
-      ? await resolveSpotify(rawQuery, { maxTracks: MAX_PLAYLIST_TRACKS })
-      : await resolveQueryOrUrl(rawQuery, { maxTracks: MAX_PLAYLIST_TRACKS });
+    // Paralelkan koneksi ke voice channel + pengambilan info lagu agar lebih cepat
+    const resolvePromise = isSpotifyUrl(rawQuery)
+      ? resolveSpotify(rawQuery, { maxTracks: MAX_PLAYLIST_TRACKS })
+      : resolveQueryOrUrl(rawQuery, { maxTracks: MAX_PLAYLIST_TRACKS });
+
+    const [resolved] = await Promise.all([
+      resolvePromise,
+      player.connect(voiceChannel, message.channel),
+    ]);
 
     if (!resolved.tracks || resolved.tracks.length === 0) {
+      if (!wasAlreadyPlaying && !player.current && player.queue.length === 0) {
+        player.scheduleIdleDisconnect();
+      }
       return statusMsg.edit('❌ Tidak ada lagu yang bisa diputar dari link tersebut.');
     }
 
@@ -113,12 +124,6 @@ async function handlePlay(message, rawQuery) {
       ...t,
       requestedBy: message.author.toString(),
     }));
-
-    const player = music.getOrCreate(message.guild.id);
-    const wasAlreadyPlaying = Boolean(player.current);
-
-    await player.connect(voiceChannel, message.channel);
-    await player.enqueue(tracks);
 
     if (tracks.length > 1) {
       const embed = new EmbedBuilder()
@@ -134,8 +139,18 @@ async function handlePlay(message, rawQuery) {
             : `**${resolved.title}**\nBerhasil menambahkan **${tracks.length}** lagu ke antrean.`
         );
       if (resolved.thumbnail) embed.setThumbnail(resolved.thumbnail);
-      return statusMsg.edit({ content: '', embeds: [embed] });
+      await statusMsg.edit({ content: '', embeds: [embed] }).catch(() => {});
+      await player.enqueue(tracks);
+      return;
     }
+
+    if (!wasAlreadyPlaying) {
+      await statusMsg
+        .edit(`⏳ Menyiapkan audio **${tracks[0].title}**...`)
+        .catch(() => {});
+    }
+
+    await player.enqueue(tracks);
 
     const track = tracks[0];
     if (wasAlreadyPlaying) {
@@ -157,6 +172,9 @@ async function handlePlay(message, rawQuery) {
     await statusMsg.delete().catch(() => {});
   } catch (error) {
     console.error('[!play error]', error);
+    if (!wasAlreadyPlaying && !player.current && player.queue.length === 0) {
+      player.scheduleIdleDisconnect();
+    }
     return statusMsg.edit(`❌ Gagal memproses lagu: ${error.message}`);
   }
 }

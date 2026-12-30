@@ -8,9 +8,14 @@ import {
   joinVoiceChannel,
 } from "@discordjs/voice";
 import { EmbedBuilder } from "discord.js";
-import { createAudioStream } from "./youtube.js";
+import {
+  createAudioStream,
+  deletePreloadedFile,
+  preloadTrack,
+} from "./youtube.js";
 
 const IDLE_DISCONNECT_MS = 3 * 60 * 1000; // 3 menit
+const PRELOAD_DELAY_MS = 2_000; // mulai preload lagu berikutnya 2 detik setelah lagu sekarang mulai
 const SPOTIFY_GREEN = 0x1db954;
 
 export function formatDuration(ms) {
@@ -38,8 +43,11 @@ class GuildMusicPlayer {
     this.loopMode = "off"; // 'off' | 'track' | 'queue'
     this.activeCleanup = null;
     this.idleTimer = null;
+    this.preloadTimer = null;
+    this.activePreload = null; // { track, cancel }
     this.skipNextLoop = false;
     this.isTransitioning = false;
+    this.playSessionId = 0;
 
     this.audioPlayer = createAudioPlayer({
       behaviors: {
@@ -71,7 +79,6 @@ class GuildMusicPlayer {
           .catch(() => {});
       }
       this.skipNextLoop = true;
-      // AudioPlayer automatically transitions to Idle after an error, which invokes playNext()
       if (this.audioPlayer.state.status === AudioPlayerStatus.Idle) {
         this.playNext().catch(() => {});
       }
@@ -91,6 +98,48 @@ class GuildMusicPlayer {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
     }
+  }
+
+  clearPreload() {
+    if (this.preloadTimer) {
+      clearTimeout(this.preloadTimer);
+      this.preloadTimer = null;
+    }
+    if (this.activePreload) {
+      const cancel = this.activePreload.cancel;
+      this.activePreload = null;
+      cancel();
+    }
+  }
+
+  cleanupAllPreloadedFiles() {
+    this.clearPreload();
+    if (this.current) {
+      deletePreloadedFile(this.current).catch(() => {});
+    }
+    for (const track of this.queue) {
+      deletePreloadedFile(track).catch(() => {});
+    }
+  }
+
+  schedulePreloadNext() {
+    const nextTrack = this.queue[0];
+    if (!nextTrack || nextTrack.preloadedFile) return;
+    if (this.activePreload?.track === nextTrack) return;
+
+    this.clearPreload();
+    this.preloadTimer = setTimeout(() => {
+      this.preloadTimer = null;
+      const targetTrack = this.queue[0];
+      if (!targetTrack || targetTrack.preloadedFile) return;
+      const job = preloadTrack(targetTrack);
+      this.activePreload = { track: targetTrack, cancel: job.cancel };
+      job.promise.finally(() => {
+        if (this.activePreload?.track === targetTrack) {
+          this.activePreload = null;
+        }
+      });
+    }, PRELOAD_DELAY_MS);
   }
 
   scheduleIdleDisconnect() {
@@ -150,6 +199,7 @@ class GuildMusicPlayer {
 
     connection.on(VoiceConnectionStatus.Destroyed, () => {
       this.cleanupStream();
+      this.cleanupAllPreloadedFiles();
       this.clearIdleTimer();
     });
 
@@ -162,39 +212,65 @@ class GuildMusicPlayer {
     this.queue.push(...tracks);
 
     const isIdle =
-      this.audioPlayer.state.status === AudioPlayerStatus.Idle && !this.current;
+      this.audioPlayer.state.status === AudioPlayerStatus.Idle &&
+      !this.current &&
+      !this.isTransitioning;
     if (isIdle) {
       await this.playNext();
+    } else {
+      this.schedulePreloadNext();
     }
   }
 
   async playNext() {
     if (this.isTransitioning) return;
     this.isTransitioning = true;
+    const sessionId = ++this.playSessionId;
 
     try {
       this.cleanupStream();
 
-      if (!this.skipNextLoop && this.current) {
+      const previousTrack = this.current;
+      if (!this.skipNextLoop && previousTrack) {
         if (this.loopMode === "track") {
-          this.queue.unshift(this.current);
+          this.queue.unshift(previousTrack);
         } else if (this.loopMode === "queue") {
-          this.queue.push(this.current);
+          deletePreloadedFile(previousTrack).catch(() => {});
+          this.queue.push(previousTrack);
+        } else {
+          deletePreloadedFile(previousTrack).catch(() => {});
         }
+      } else if (previousTrack) {
+        deletePreloadedFile(previousTrack).catch(() => {});
       }
       this.skipNextLoop = false;
 
       const nextTrack = this.queue.shift();
       if (!nextTrack) {
         this.current = null;
+        this.clearPreload();
         this.scheduleIdleDisconnect();
         return;
+      }
+
+      // Jika preload untuk nextTrack masih setengah jalan, hentikan agar langsung stream live
+      if (this.activePreload?.track === nextTrack && !nextTrack.preloadedFile) {
+        this.clearPreload();
       }
 
       this.current = nextTrack;
       this.clearIdleTimer();
 
-      const { stream, inputType, cleanup } = createAudioStream(nextTrack);
+      const { stream, inputType, cleanup } = await createAudioStream(nextTrack, {
+        keepPreloadedFile: this.loopMode === "track",
+      });
+
+      // Jika user sempat !skip / !stop / !leave selama proses loading, batalkan stream ini
+      if (sessionId !== this.playSessionId) {
+        cleanup();
+        return;
+      }
+
       this.activeCleanup = cleanup;
 
       const resource = createAudioResource(stream, {
@@ -207,7 +283,11 @@ class GuildMusicPlayer {
         const embed = this.buildNowPlayingEmbed(nextTrack);
         await this.textChannel.send({ embeds: [embed] }).catch(() => {});
       }
+
+      // Siapkan lagu berikutnya di background agar ganti lagu di playlist hampir instan
+      this.schedulePreloadNext();
     } catch (error) {
+      if (sessionId !== this.playSessionId) return;
       console.error(`[Player ${this.guildId}] Gagal memulai stream:`, error);
       this.cleanupStream();
       if (this.textChannel) {
@@ -222,7 +302,9 @@ class GuildMusicPlayer {
       await this.playNext();
       return;
     } finally {
-      this.isTransitioning = false;
+      if (sessionId === this.playSessionId) {
+        this.isTransitioning = false;
+      }
     }
   }
 
@@ -267,8 +349,14 @@ class GuildMusicPlayer {
   skip() {
     if (!this.current) return false;
     this.skipNextLoop = true;
+    this.playSessionId++;
+    this.isTransitioning = false;
     this.cleanupStream();
-    this.audioPlayer.stop(true);
+    if (this.audioPlayer.state.status === AudioPlayerStatus.Idle) {
+      this.playNext().catch(() => {});
+    } else {
+      this.audioPlayer.stop(true);
+    }
     return true;
   }
 
@@ -285,6 +373,9 @@ class GuildMusicPlayer {
   }
 
   stop() {
+    this.playSessionId++;
+    this.isTransitioning = false;
+    this.cleanupAllPreloadedFiles();
     this.queue = [];
     this.current = null;
     this.skipNextLoop = true;
@@ -298,6 +389,10 @@ class GuildMusicPlayer {
       const j = Math.floor(Math.random() * (i + 1));
       [this.queue[i], this.queue[j]] = [this.queue[j], this.queue[i]];
     }
+    if (this.activePreload && this.activePreload.track !== this.queue[0]) {
+      this.clearPreload();
+    }
+    this.schedulePreloadNext();
   }
 
   cycleLoop() {
@@ -308,6 +403,9 @@ class GuildMusicPlayer {
   }
 
   destroy() {
+    this.playSessionId++;
+    this.isTransitioning = false;
+    this.cleanupAllPreloadedFiles();
     this.queue = [];
     this.current = null;
     this.cleanupStream();
