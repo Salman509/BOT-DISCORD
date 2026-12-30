@@ -163,48 +163,87 @@ class GuildMusicPlayer {
     if (
       this.connection &&
       this.voiceChannelId === voiceChannel.id &&
-      this.connection.state.status !== VoiceConnectionStatus.Destroyed
+      this.connection.state.status === VoiceConnectionStatus.Ready
     ) {
       return;
     }
 
-    if (this.connection) {
+    const maxAttempts = 2;
+    let lastError = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (this.connection) {
+        try {
+          if (this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+            this.connection.destroy();
+          }
+        } catch {
+          // Ignore
+        }
+        this.connection = null;
+        this.voiceChannelId = null;
+      }
+
+      const connection = joinVoiceChannel({
+        channelId: voiceChannel.id,
+        guildId: voiceChannel.guild.id,
+        adapterCreator: voiceChannel.guild.voiceAdapterCreator,
+        selfDeaf: true,
+      });
+
+      this.connection = connection;
+      this.voiceChannelId = voiceChannel.id;
+
+      connection.on("error", (err) => {
+        console.error(`[Voice ${this.guildId}] Error:`, err.message);
+      });
+
+      connection.on(VoiceConnectionStatus.Disconnected, async () => {
+        try {
+          await Promise.race([
+            entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
+            entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
+          ]);
+        } catch {
+          if (this.connection === connection) {
+            this.destroy();
+          }
+        }
+      });
+
+      connection.on(VoiceConnectionStatus.Destroyed, () => {
+        if (this.connection === connection) {
+          this.cleanupStream();
+          this.cleanupAllPreloadedFiles();
+          this.clearIdleTimer();
+        }
+      });
+
       try {
-        this.connection.destroy();
-      } catch {
-        // Ignore
+        await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
+        connection.subscribe(this.audioPlayer);
+        return;
+      } catch (err) {
+        const stuckStatus = connection.state.status;
+        console.warn(
+          `[Voice ${this.guildId}] Percobaan ${attempt}/${maxAttempts} gagal (status: ${stuckStatus}): ${err.message}`,
+        );
+        lastError = new Error(
+          `Gagal terhubung ke voice channel (timeout di status "${stuckStatus}"). Cek koneksi internet/WiFi HP lalu coba lagi.`,
+        );
+        try {
+          if (connection.state.status !== VoiceConnectionStatus.Destroyed) {
+            connection.destroy();
+          }
+        } catch {
+          // Ignore
+        }
+        this.connection = null;
+        this.voiceChannelId = null;
       }
     }
 
-    const connection = joinVoiceChannel({
-      channelId: voiceChannel.id,
-      guildId: voiceChannel.guild.id,
-      adapterCreator: voiceChannel.guild.voiceAdapterCreator,
-      selfDeaf: true,
-    });
-
-    this.connection = connection;
-    this.voiceChannelId = voiceChannel.id;
-
-    connection.on(VoiceConnectionStatus.Disconnected, async () => {
-      try {
-        await Promise.race([
-          entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
-          entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
-        ]);
-      } catch {
-        this.destroy();
-      }
-    });
-
-    connection.on(VoiceConnectionStatus.Destroyed, () => {
-      this.cleanupStream();
-      this.cleanupAllPreloadedFiles();
-      this.clearIdleTimer();
-    });
-
-    await entersState(connection, VoiceConnectionStatus.Ready, 20_000);
-    connection.subscribe(this.audioPlayer);
+    throw lastError;
   }
 
   async enqueue(tracks) {
