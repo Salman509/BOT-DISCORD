@@ -103,15 +103,22 @@ async function handlePlay(message, rawQuery) {
   const wasAlreadyPlaying = Boolean(player.current || player.isTransitioning);
 
   try {
+    const tPlay = Date.now();
     // Paralelkan koneksi ke voice channel + pengambilan info lagu agar lebih cepat
-    const resolvePromise = isSpotifyUrl(rawQuery)
-      ? resolveSpotify(rawQuery, { maxTracks: MAX_PLAYLIST_TRACKS })
-      : resolveQueryOrUrl(rawQuery, { maxTracks: MAX_PLAYLIST_TRACKS });
+    const resolvePromise = (
+      isSpotifyUrl(rawQuery)
+        ? resolveSpotify(rawQuery, { maxTracks: MAX_PLAYLIST_TRACKS })
+        : resolveQueryOrUrl(rawQuery, { maxTracks: MAX_PLAYLIST_TRACKS })
+    ).then((res) => {
+      console.log(`[Timing] Resolve link: ${Date.now() - tPlay}ms`);
+      return res;
+    });
 
-    const [resolved] = await Promise.all([
-      resolvePromise,
-      player.connect(voiceChannel, message.channel),
-    ]);
+    const connectPromise = player.connect(voiceChannel, message.channel).then(() => {
+      console.log(`[Timing] Voice connect: ${Date.now() - tPlay}ms`);
+    });
+
+    const [resolved] = await Promise.all([resolvePromise, connectPromise]);
 
     if (!resolved.tracks || resolved.tracks.length === 0) {
       if (!wasAlreadyPlaying && !player.current && player.queue.length === 0) {

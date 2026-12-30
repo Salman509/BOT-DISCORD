@@ -614,18 +614,30 @@ export async function createAudioStream(track, { keepPreloadedFile = false } = {
   }
 
   const target = track.audioSourceUrl || `ytsearch1:${track.searchQuery}`;
+  const tStart = Date.now();
 
   try {
-    return await spawnYtDlpStream(target, { useRemoteEjs: false, fastClient: true });
+    const res = await spawnYtDlpStream(target, { useRemoteEjs: false, fastClient: true });
+    console.log(
+      `[Timing] Audio live (mode cepat): ${Date.now() - tStart}ms | type=${res.inputType}`
+    );
+    return res;
   } catch (err) {
+    console.warn(
+      `[yt-dlp] Mode cepat gagal dalam ${Date.now() - tStart}ms (${err.message.slice(0, 120)}), fallback ke default...`
+    );
     // Fallback ke client default (termasuk tv_samsung) + remote EJS jika mode cepat gagal
     const needsRemoteEjs =
       process.env.YTDLP_REMOTE_EJS !== '1' &&
       /403|forbidden|ejs|challenge|signature/i.test(err.message);
-    return await spawnYtDlpStream(target, {
+    const res = await spawnYtDlpStream(target, {
       useRemoteEjs: needsRemoteEjs,
       fastClient: false,
     });
+    console.log(
+      `[Timing] Audio live (fallback): ${Date.now() - tStart}ms | type=${res.inputType}`
+    );
+    return res;
   }
 }
 

@@ -220,7 +220,8 @@ class GuildMusicPlayer {
       });
 
       try {
-        await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
+        const timeoutMs = attempt === 1 ? 6_000 : 12_000;
+        await entersState(connection, VoiceConnectionStatus.Ready, timeoutMs);
         connection.subscribe(this.audioPlayer);
         return;
       } catch (err) {
