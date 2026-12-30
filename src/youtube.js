@@ -15,6 +15,10 @@ const USER_AGENT =
 // Utamakan WebM Opus agar bisa langsung diputar Discord tanpa re-encode FFmpeg
 const AUDIO_FORMAT = 'bestaudio[ext=webm][acodec=opus]/bestaudio/best';
 
+// Jika mode cepat (skip tv_samsung) gagal 403 meski sudah pakai EJS, nonaktifkan otomatis
+// agar lagu berikutnya tidak buang waktu gagal dulu sebelum fallback.
+let fastClientHealthy = true;
+
 export function getYtDlpPath() {
   const binaryName = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
   const localPath = resolve(__dirname, '..', 'bin', binaryName);
@@ -60,10 +64,12 @@ function parseDurationTextToMs(text) {
   return seconds * 1000;
 }
 
-function getBaseYtDlpArgs({ useRemoteEjs = false, fastClient = true } = {}) {
+function getBaseYtDlpArgs({ fastClient = true } = {}) {
   const args = [
     '--js-runtimes',
     `node:${process.execPath}`,
+    '--remote-components',
+    'ejs:github',
     '--force-ipv4',
     '--no-warnings',
   ];
@@ -71,12 +77,6 @@ function getBaseYtDlpArgs({ useRemoteEjs = false, fastClient = true } = {}) {
   // Lewati tv_samsung agar tidak kena jeda iklan "Sleeping 4.00 seconds" & download player ekstra
   if (fastClient) {
     args.push('--extractor-args', 'youtube:player_client=default,-tv_samsung');
-  }
-
-  // Hanya pakai remote EJS saat fallback atau jika diminta lewat env,
-  // supaya tidak buang waktu cek GitHub di setiap lagu.
-  if (useRemoteEjs || process.env.YTDLP_REMOTE_EJS === '1') {
-    args.push('--remote-components', 'ejs:github');
   }
 
   if (process.env.YTDLP_COOKIES_FILE?.trim()) {
@@ -516,11 +516,11 @@ async function probeOrTranscode(sourceStream, onBaseCleanup) {
   };
 }
 
-async function spawnYtDlpStream(target, { useRemoteEjs = false, fastClient = true } = {}) {
+async function spawnYtDlpStream(target, { fastClient = true } = {}) {
   const ytdlp = spawn(
     getYtDlpPath(),
     [
-      ...getBaseYtDlpArgs({ useRemoteEjs, fastClient }),
+      ...getBaseYtDlpArgs({ fastClient }),
       '-f',
       AUDIO_FORMAT,
       '--no-playlist',
@@ -616,29 +616,29 @@ export async function createAudioStream(track, { keepPreloadedFile = false } = {
   const target = track.audioSourceUrl || `ytsearch1:${track.searchQuery}`;
   const tStart = Date.now();
 
-  try {
-    const res = await spawnYtDlpStream(target, { useRemoteEjs: false, fastClient: true });
-    console.log(
-      `[Timing] Audio live (mode cepat): ${Date.now() - tStart}ms | type=${res.inputType}`
-    );
-    return res;
-  } catch (err) {
-    console.warn(
-      `[yt-dlp] Mode cepat gagal dalam ${Date.now() - tStart}ms (${err.message.slice(0, 120)}), fallback ke default...`
-    );
-    // Fallback ke client default (termasuk tv_samsung) + remote EJS jika mode cepat gagal
-    const needsRemoteEjs =
-      process.env.YTDLP_REMOTE_EJS !== '1' &&
-      /403|forbidden|ejs|challenge|signature/i.test(err.message);
-    const res = await spawnYtDlpStream(target, {
-      useRemoteEjs: needsRemoteEjs,
-      fastClient: false,
-    });
-    console.log(
-      `[Timing] Audio live (fallback): ${Date.now() - tStart}ms | type=${res.inputType}`
-    );
-    return res;
+  if (fastClientHealthy) {
+    try {
+      const res = await spawnYtDlpStream(target, { fastClient: true });
+      console.log(
+        `[Timing] Audio live (mode cepat): ${Date.now() - tStart}ms | type=${res.inputType}`
+      );
+      return res;
+    } catch (err) {
+      console.warn(
+        `[yt-dlp] Mode cepat gagal dalam ${Date.now() - tStart}ms (${err.message.slice(0, 120)}), beralih ke default...`
+      );
+      if (/403|forbidden|format is not available/i.test(err.message)) {
+        fastClientHealthy = false;
+      }
+    }
   }
+
+  const tFallback = Date.now();
+  const res = await spawnYtDlpStream(target, { fastClient: false });
+  console.log(
+    `[Timing] Audio live (default): ${Date.now() - tFallback}ms | type=${res.inputType}`
+  );
+  return res;
 }
 
 export function preloadTrack(track) {
@@ -652,7 +652,7 @@ export function preloadTrack(track) {
   let proc = null;
   let cancelled = false;
 
-  const runDownload = ({ useRemoteEjs = false, fastClient = true } = {}) =>
+  const runDownload = ({ fastClient = true } = {}) =>
     new Promise((resolvePromise, reject) => {
       if (cancelled) {
         resolvePromise(false);
@@ -662,7 +662,7 @@ export function preloadTrack(track) {
       proc = spawn(
         getYtDlpPath(),
         [
-          ...getBaseYtDlpArgs({ useRemoteEjs, fastClient }),
+          ...getBaseYtDlpArgs({ fastClient }),
           '-f',
           AUDIO_FORMAT,
           '--no-playlist',
@@ -700,13 +700,14 @@ export function preloadTrack(track) {
       });
     });
 
-  const promise = runDownload({ useRemoteEjs: false, fastClient: true }).catch((err) => {
-    if (cancelled) return false;
-    const needsRemoteEjs =
-      process.env.YTDLP_REMOTE_EJS !== '1' &&
-      /403|forbidden|ejs|challenge|signature/i.test(err.message);
-    return runDownload({ useRemoteEjs: needsRemoteEjs, fastClient: false }).catch(() => false);
-  });
+  const promise = (
+    fastClientHealthy
+      ? runDownload({ fastClient: true }).catch(() => {
+          if (cancelled) return false;
+          return runDownload({ fastClient: false }).catch(() => false);
+        })
+      : runDownload({ fastClient: false }).catch(() => false)
+  );
 
   const cancel = () => {
     cancelled = true;
