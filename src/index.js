@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import {
   ActivityType,
   Client,
@@ -11,8 +11,15 @@ import { MusicManager, formatDuration } from './player.js';
 import { isSpotifyUrl, resolveSpotify } from './spotify.js';
 import { resolveQueryOrUrl } from './youtube.js';
 
+// override: true agar PREFIX di .env tidak tertimpa variabel sistem PREFIX milik Termux
+dotenv.config({ override: true });
+
 const TOKEN = process.env.DISCORD_TOKEN?.trim();
-const PREFIX = process.env.PREFIX?.trim() || '!';
+const envPrefix = process.env.BOT_PREFIX?.trim() || process.env.PREFIX?.trim();
+const PREFIX =
+  envPrefix && !envPrefix.includes('/com.termux/') && !envPrefix.startsWith('/data/')
+    ? envPrefix
+    : '!';
 const MAX_PLAYLIST_TRACKS = Math.max(1, Number(process.env.MAX_PLAYLIST_TRACKS) || 50);
 const SPOTIFY_GREEN = 0x1db954;
 
