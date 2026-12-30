@@ -20,8 +20,18 @@ export function isHttpUrl(input) {
 }
 
 function getJsRuntimeArgs() {
-  // Pass Node.js path so yt-dlp can solve YouTube's JS challenges reliably
-  return ['--js-runtimes', `node:${process.execPath}`];
+  // Pass Node.js path + remote EJS solver + IPv4 agar tidak kena YouTube HTTP 403 (terutama di Termux/Linux)
+  const args = [
+    '--js-runtimes',
+    `node:${process.execPath}`,
+    '--remote-components',
+    'ejs:github',
+    '--force-ipv4',
+  ];
+  if (process.env.YTDLP_COOKIES_FILE?.trim()) {
+    args.push('--cookies', process.env.YTDLP_COOKIES_FILE.trim());
+  }
+  return args;
 }
 
 function runYtDlpJson(args) {
@@ -152,7 +162,7 @@ export function createAudioStream(track) {
     [
       ...getJsRuntimeArgs(),
       '-f',
-      'bestaudio[ext=webm]/bestaudio[ext=m4a]/bestaudio/best',
+      'bestaudio/best',
       '--no-playlist',
       '--no-warnings',
       '--quiet',
