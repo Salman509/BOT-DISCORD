@@ -94,7 +94,7 @@ async function handlePlay(message, rawQuery) {
     existingPlayer.current
   ) {
     return message.reply(
-      '❌ Bot sedang memutar musik di voice channel lain. Pindah ke channel bot atau gunakan `!stop`.'
+      `❌ Bot sedang memutar musik di voice channel lain. Pindah ke channel bot atau gunakan \`${PREFIX}stop\`.`
     );
   }
 
@@ -249,7 +249,7 @@ client.on(Events.ShardReconnecting, (id) => {
 
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot || !message.guild) return;
-  if (!message.content.startsWith(PREFIX)) return;
+  if (!message.content.toLowerCase().startsWith(PREFIX.toLowerCase())) return;
 
   const withoutPrefix = message.content.slice(PREFIX.length).trim();
   if (!withoutPrefix) return;
